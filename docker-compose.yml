@@ -1,0 +1,104 @@
+# RAG Arena -- local infrastructure. Two retrieval rooms (Postgres+pgvector,
+# Neo4j GraphRAG) plus a logging-only Mongo instance for monitor_step()'s
+# trace logs. Goal: zero cloud signups (no Atlas account, no Neo4j Aura
+# account) so the lab works identically on any student's machine with just
+# `docker compose up -d`.
+
+services:
+
+  # --- Room 1: Naive RAG -----------------------------------------------------
+  # Postgres + the pgvector extension. pgvector adds a VECTOR column type and
+  # the <=> (cosine distance) operator, so similarity search runs as plain SQL.
+  postgres:
+    image: pgvector/pgvector:pg16   # official Postgres 16 image, pgvector pre-installed
+    container_name: rag_postgres
+    environment:
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: ragpass     # dev-only credentials, not for production use
+      POSTGRES_DB: rag_naive
+    ports:
+      - "5432:5432"                  # standard Postgres port
+    volumes:
+      - pgdata:/var/lib/postgresql/data   # persists data across container restarts
+
+  # --- Monitoring log store ---------------------------------------------------
+  # MongoDB, used ONLY as the store @monitor_step() writes trace logs to (a
+  # "monitoring" database on this instance) -- NOT a retrieval room. The
+  # original third room (Multimodal RAG: CLIP text+image embeddings) was
+  # dropped to avoid the sentence-transformers/torch download in the lab
+  # environment, and because self-hosted MongoDB has no native vector index
+  # anyway (that room did brute-force cosine similarity in Python). Plain
+  # standalone instance now -- no --replSet/mongo-init, since that complexity
+  # was only needed for Change Streams (the realtime dashboard feature),
+  # which is a separate, deferred project.
+  mongo:
+    image: mongo:7
+    container_name: rag_mongo
+    ports:
+      - "27017:27017"
+    volumes:
+      - mongodata:/data/db
+
+  # --- Room 2: GraphRAG --------------------------------------------------------
+  # Neo4j. Books are nodes; category/related-book links are edges. Retrieval is
+  # vector similarity to find an entry node, THEN graph traversal outward from
+  # it -- the hybrid pattern real GraphRAG systems use, not pure vector lookup.
+  neo4j:
+    image: neo4j:5
+    container_name: rag_neo4j
+    environment:
+      NEO4J_AUTH: neo4j/ragpass123   # dev-only credentials
+    ports:
+      - "7474:7474"   # browser UI -- http://localhost:7474, useful for visually
+                       # inspecting the graph students build
+      - "7687:7687"   # bolt protocol -- this is the port the Python driver uses
+    volumes:
+      - neo4jdata:/data
+
+  # --- App container -----------------------------------------------------
+  # Runs the scripts (scraping, embedding, insertion, retrieval). Built from
+  # the project's own Dockerfile, on the same docker network as the 3 DBs.
+  app:
+    build: .
+    container_name: rag_app
+    depends_on:
+      - postgres
+      - mongo
+      - neo4j
+      - ollama
+    environment:
+      # IMPORTANT: inside the docker network, services reach each other by
+      # SERVICE NAME, not "localhost". "localhost" inside this container
+      # refers to the app container itself, not the postgres container --
+      # this is the #1 connection error students will hit here.
+      POSTGRES_HOST: postgres
+      MONGO_HOST: mongo
+      NEO4J_HOST: neo4j
+      OLLAMA_HOST: ollama
+    volumes:
+      - ./scripts:/app/scripts
+      - ./data:/app/data
+      - ./logs:/app/logs
+      - ./cli.py:/app/cli.py
+    stdin_open: true
+    tty: true
+
+  # --- Embeddings: Ollama (text) ---------------------------------------------
+  # Runs as its own service so the app container reaches it at "ollama:11434"
+  # -- same service-name pattern as postgres/mongo/neo4j, no host-vs-container
+  # localhost confusion. The all-minilm model must be pulled once after the
+  # container starts (it's a runtime action against the running server, not
+  # a build-time step) -- run: docker compose exec ollama ollama pull all-minilm
+  ollama:
+    image: ollama/ollama
+    container_name: rag_ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollamadata:/root/.ollama   # caches pulled models across restarts
+
+volumes:
+  pgdata:
+  mongodata:
+  neo4jdata:
+  ollamadata:
